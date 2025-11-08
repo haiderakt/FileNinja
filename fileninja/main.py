@@ -17,7 +17,8 @@ from fileninja.renamer import (
     SuffixRule,
     RemoveRule,
     CaseRule,
-    NumberingRule
+    NumberingRule,
+    RenameOperation
 )
 from fileninja.history import HistoryManager
 
@@ -337,6 +338,7 @@ def rename(
     number_start: int = typer.Option(1, "--number-start", help="Starting number for numbering"),
     number_digits: int = typer.Option(3, "--number-digits", help="Number of digits for numbering"),
     on_conflict: str = typer.Option("skip", "--on-conflict", help="How to handle conflicts: skip, number, abort"),
+    interactive: bool = typer.Option(False, "--interactive", help="Prompt for each file individually"),
     yes: bool = typer.Option(False, "--yes", "-y", help="Skip confirmation prompt")
 ):
     """
@@ -425,25 +427,104 @@ def rename(
             console.print(f"  ... and {len(changes) - 5} more files")
         
         # Confirm
-        if not yes:
+        if not yes and not interactive:
             confirm = Confirm.ask("\n[bold]Proceed with renaming?[/bold]", default=False)
             if not confirm:
                 console.print("[yellow]Operation cancelled.[/yellow]")
                 return
         
         # Execute rename
-        console.print("\n[bold]Renaming files...[/bold]")
-        
-        with Progress(
-            SpinnerColumn(),
-            TextColumn("[progress.description]{task.description}"),
-            console=console
-        ) as progress:
-            task = progress.add_task(description="Renaming...", total=len(changes))
+        if interactive:
+            console.print("\n[bold]Interactive mode:[/bold] (y=yes, n=no, a=all, q=quit)\n")
             
-            results = engine.execute(operations, on_conflict=on_conflict)
+            results = []
+            auto_accept = False
             
-            progress.update(task, completed=len(changes))
+            for op in changes:
+                if auto_accept:
+                    # Auto-accept all remaining
+                    try:
+                        new_path = op.new_path
+                        if new_path.exists() and on_conflict == "skip":
+                            continue
+                        op.original_path.rename(new_path)
+                        results.append((op.original_path, new_path))
+                    except Exception as e:
+                        console.print(f"[red]Error: {e}[/red]")
+                    continue
+                
+                # Show the change
+                console.print(f"[red]{op.original_path.name}[/red] → [green]{op.new_name}[/green]")
+                
+                while True:
+                    response = input("Rename this file? [y/n/a/q]: ").lower().strip()
+                    
+                    if response == 'y':
+                        # Rename this file
+                        try:
+                            new_path = op.new_path
+                            
+                            # Check for conflicts
+                            if new_path.exists():
+                                if on_conflict == "skip":
+                                    console.print(f"[yellow]  Skipping: {new_path} already exists[/yellow]")
+                                    break
+                                elif on_conflict == "abort":
+                                    console.print(f"[red]  Aborting: {new_path} already exists[/red]")
+                                    auto_accept = False
+                                    results = []  # Clear results
+                                    break
+                            
+                            op.original_path.rename(new_path)
+                            results.append((op.original_path, new_path))
+                            console.print(f"[green]  ✓ Renamed[/green]")
+                        except Exception as e:
+                            console.print(f"[red]  Error: {e}[/red]")
+                        break
+                    
+                    elif response == 'n':
+                        console.print("[dim]  Skipped[/dim]")
+                        break
+                    
+                    elif response == 'a':
+                        # Accept this and all remaining
+                        console.print("[cyan]  Renaming this and all remaining files...[/cyan]")
+                        
+                        try:
+                            op.original_path.rename(op.new_path)
+                            results.append((op.original_path, op.new_path))
+                            console.print(f"[green]  ✓ Renamed[/green]")
+                        except Exception as e:
+                            console.print(f"[red]  Error: {e}[/red]")
+                        
+                        auto_accept = True
+                        break
+                    
+                    elif response == 'q':
+                        console.print("[yellow]  Quitting...[/yellow]")
+                        auto_accept = False
+                        break
+                    
+                    else:
+                        console.print("[yellow]  Invalid input. Please enter y, n, a, or q.[/yellow]")
+                
+                if response == 'q':
+                    break
+            
+            console.print()
+        else:
+            console.print("\n[bold]Renaming files...[/bold]")
+            
+            with Progress(
+                SpinnerColumn(),
+                TextColumn("[progress.description]{task.description}"),
+                console=console
+            ) as progress:
+                task = progress.add_task(description="Renaming...", total=len(changes))
+                
+                results = engine.execute(operations, on_conflict=on_conflict)
+                
+                progress.update(task, completed=len(changes))
         
         # Save to history
         if results:
@@ -504,6 +585,184 @@ def undo():
         else:
             console.print("[red]Could not undo operation. Some files may have been moved or deleted.[/red]")
             
+    except Exception as e:
+        console.print(f"[red]Error:[/red] {e}")
+        raise typer.Exit(code=1)
+
+
+@app.command()
+def clean(
+    path: str = typer.Option(".", "--path", "-p", help="Path to scan"),
+    recursive: bool = typer.Option(False, "--recursive", "-r", help="Scan subdirectories"),
+    pattern: Optional[str] = typer.Option(None, "--pattern", help="Filter files by pattern"),
+    preview_only: bool = typer.Option(False, "--preview", help="Preview changes without applying"),
+    yes: bool = typer.Option(False, "--yes", "-y", help="Skip confirmation prompt")
+):
+    """
+    Smart clean: Auto-detect and fix common filename issues.
+    
+    Automatically fixes:
+      • Multiple consecutive spaces → single space
+      • Leading/trailing spaces
+      • Special characters (!, @, #, $, %, etc.) → removed or replaced
+      • Mixed case with spaces → lowercase with underscores
+      • Multiple underscores/dashes → single
+    
+    EXAMPLES:
+      # Preview what would be cleaned
+      fileninja clean --path ./downloads --preview
+      
+      # Clean all files in directory
+      fileninja clean --path ./documents --yes
+      
+      # Clean only specific file types
+      fileninja clean --pattern "*.pdf" --recursive
+    """
+    try:
+        from fileninja.scanner import FileScanner
+        
+        # Scan files
+        scanner = FileScanner(path)
+        files = scanner.scan(recursive=recursive, pattern=pattern)
+        
+        if not files:
+            console.print("[yellow]No files found matching the criteria.[/yellow]")
+            return
+        
+        # Build smart cleaning rules
+        operations = []
+        issues_found = {
+            'multiple_spaces': 0,
+            'special_chars': 0,
+            'leading_trailing': 0,
+            'multiple_separators': 0,
+            'mixed_case': 0
+        }
+        
+        import re
+        
+        for file_info in files:
+            original_name = file_info.name
+            cleaned_name = original_name
+            path_obj = Path(cleaned_name)
+            stem = path_obj.stem
+            ext = path_obj.suffix
+            
+            # Track changes
+            had_multiple_spaces = '  ' in stem
+            had_special_chars = bool(re.search(r'[!@#$%^&*()\[\]{};:,<>?\\|`~+=]', stem))
+            had_leading_trailing = stem != stem.strip()
+            
+            # 1. Remove leading/trailing spaces
+            if stem != stem.strip():
+                issues_found['leading_trailing'] += 1
+            stem = stem.strip()
+            
+            # 2. Replace special characters (except - and _)
+            if re.search(r'[!@#$%^&*()\[\]{};:,<>?\\|`~+=]', stem):
+                issues_found['special_chars'] += 1
+                stem = re.sub(r'[!@#$%^&*()\[\]{};:,<>?\\|`~+=]', '', stem)
+            
+            # 3. Replace multiple spaces with single space
+            if '  ' in stem:
+                issues_found['multiple_spaces'] += 1
+                stem = re.sub(r'\s+', ' ', stem)
+            
+            # 4. Replace multiple underscores/dashes with single
+            if '__' in stem or '--' in stem:
+                issues_found['multiple_separators'] += 1
+                stem = re.sub(r'_+', '_', stem)
+                stem = re.sub(r'-+', '-', stem)
+            
+            # 5. If has spaces and mixed case, convert to lowercase with underscores
+            if ' ' in stem and not stem.islower():
+                issues_found['mixed_case'] += 1
+                stem = stem.lower().replace(' ', '_')
+            
+            # Final cleanup: remove any remaining problematic patterns
+            stem = stem.strip('_- ')
+            
+            cleaned_name = f"{stem}{ext}"
+            
+            if original_name != cleaned_name:
+                operations.append((file_info, cleaned_name))
+        
+        if not operations:
+            console.print("[green]✓ All files are already clean! No issues found.[/green]")
+            return
+        
+        # Show statistics
+        console.print(f"\n[bold]Smart Clean Analysis:[/bold]\n")
+        
+        stats_text = f"[bold]Issues detected:[/bold]\n\n"
+        if issues_found['multiple_spaces'] > 0:
+            stats_text += f"• Multiple spaces: [yellow]{issues_found['multiple_spaces']}[/yellow] files\n"
+        if issues_found['special_chars'] > 0:
+            stats_text += f"• Special characters: [yellow]{issues_found['special_chars']}[/yellow] files\n"
+        if issues_found['leading_trailing'] > 0:
+            stats_text += f"• Leading/trailing spaces: [yellow]{issues_found['leading_trailing']}[/yellow] files\n"
+        if issues_found['multiple_separators'] > 0:
+            stats_text += f"• Multiple separators: [yellow]{issues_found['multiple_separators']}[/yellow] files\n"
+        if issues_found['mixed_case'] > 0:
+            stats_text += f"• Mixed case with spaces: [yellow]{issues_found['mixed_case']}[/yellow] files\n"
+        
+        stats_text += f"\n[bold]Total files to clean:[/bold] [green]{len(operations)}[/green]"
+        
+        console.print(Panel(stats_text, title="Cleaning Report", border_style="cyan"))
+        console.print()
+        
+        # Show preview
+        table = Table(title="Cleaning Preview")
+        table.add_column("Original", style="red")
+        table.add_column("→", style="dim", width=3, justify="center")
+        table.add_column("Cleaned", style="green")
+        
+        for file_info, new_name in operations[:10]:
+            table.add_row(file_info.name, "→", new_name)
+        
+        if len(operations) > 10:
+            table.add_row(f"... and {len(operations) - 10} more", "", "", style="dim")
+        
+        console.print(table)
+        
+        if preview_only:
+            console.print("\n[dim]This was a preview. Remove --preview to apply changes.[/dim]")
+            return
+        
+        # Confirm
+        if not yes:
+            confirm = Confirm.ask("\n[bold]Apply cleaning?[/bold]", default=False)
+            if not confirm:
+                console.print("[yellow]Operation cancelled.[/yellow]")
+                return
+        
+        # Execute cleaning
+        console.print("\n[bold]Cleaning files...[/bold]")
+        
+        results = []
+        for file_info, new_name in operations:
+            try:
+                new_path = file_info.path.parent / new_name
+                
+                # Check if target exists
+                if new_path.exists() and new_path != file_info.path:
+                    console.print(f"[yellow]Warning: {new_name} already exists, skipping {file_info.name}[/yellow]")
+                    continue
+                
+                file_info.path.rename(new_path)
+                results.append((file_info.path, new_path))
+            except Exception as e:
+                console.print(f"[red]Error cleaning {file_info.name}: {e}[/red]")
+        
+        # Save to history
+        if results:
+            history = HistoryManager()
+            description = f"Smart cleaned {len(results)} files in {Path(path).resolve()}"
+            history.add_entry(results, description)
+        
+        console.print(f"\n[green]✓ Successfully cleaned {len(results)} files![/green]")
+        console.print("[dim]Use 'fileninja undo' to revert this operation.[/dim]")
+        
     except Exception as e:
         console.print(f"[red]Error:[/red] {e}")
         raise typer.Exit(code=1)
