@@ -37,6 +37,50 @@ app = typer.Typer(
 console = Console()
 
 
+def build_rename_engine(
+    replace: Optional[List[str]],
+    ignore_case: bool,
+    prefix: Optional[str],
+    suffix: Optional[str],
+    remove: Optional[str],
+    lowercase: bool,
+    uppercase: bool,
+    number: bool,
+    number_start: int,
+    number_digits: int
+) -> RenameEngine:
+    """Build a rename engine from CLI options."""
+    engine = RenameEngine()
+    
+    # Add rules based on options
+    if replace:
+        if len(replace) % 2 != 0:
+            console.print("[red]Error: --replace requires pairs of values (old new)[/red]")
+            raise typer.Exit(code=1)
+        
+        for i in range(0, len(replace), 2):
+            engine.add_rule(ReplaceRule(replace[i], replace[i + 1], case_sensitive=not ignore_case))
+    
+    if prefix:
+        engine.add_rule(PrefixRule(prefix))
+    
+    if suffix:
+        engine.add_rule(SuffixRule(suffix))
+    
+    if remove:
+        engine.add_rule(RemoveRule(remove))
+    
+    if lowercase:
+        engine.add_rule(CaseRule("lower"))
+    elif uppercase:
+        engine.add_rule(CaseRule("upper"))
+    
+    if number:
+        engine.add_rule(NumberingRule(start=number_start, digits=number_digits))
+    
+    return engine
+
+
 @app.command()
 def scan(
     path: str = typer.Option(".", "--path", "-p", help="Path to scan"),
@@ -104,6 +148,7 @@ def preview(
     recursive: bool = typer.Option(False, "--recursive", "-r", help="Scan subdirectories"),
     pattern: Optional[str] = typer.Option(None, "--pattern", help="Filter files by pattern"),
     replace: Optional[List[str]] = typer.Option(None, "--replace", help="Replace text (use twice: old new)"),
+    ignore_case: bool = typer.Option(False, "--ignore-case", "-i", help="Case-insensitive replace"),
     prefix: Optional[str] = typer.Option(None, "--prefix", help="Add prefix to filenames"),
     suffix: Optional[str] = typer.Option(None, "--suffix", help="Add suffix before extension"),
     remove: Optional[str] = typer.Option(None, "--remove", help="Remove text from filenames"),
@@ -142,33 +187,10 @@ def preview(
             return
         
         # Setup rename engine
-        engine = RenameEngine()
-        
-        # Add rules based on options
-        if replace:
-            if len(replace) % 2 != 0:
-                console.print("[red]Error: --replace requires pairs of values (old new)[/red]")
-                raise typer.Exit(code=1)
-            
-            for i in range(0, len(replace), 2):
-                engine.add_rule(ReplaceRule(replace[i], replace[i + 1]))
-        
-        if prefix:
-            engine.add_rule(PrefixRule(prefix))
-        
-        if suffix:
-            engine.add_rule(SuffixRule(suffix))
-        
-        if remove:
-            engine.add_rule(RemoveRule(remove))
-        
-        if lowercase:
-            engine.add_rule(CaseRule("lower"))
-        elif uppercase:
-            engine.add_rule(CaseRule("upper"))
-        
-        if number:
-            engine.add_rule(NumberingRule(start=number_start, digits=number_digits))
+        engine = build_rename_engine(
+            replace, ignore_case, prefix, suffix, remove,
+            lowercase, uppercase, number, number_start, number_digits
+        )
         
         if not engine.rules:
             console.print("[yellow]No rename rules specified. Use --help to see available options.[/yellow]")
@@ -192,6 +214,19 @@ def preview(
             console.print("[yellow]No files will be renamed with these rules.[/yellow]")
             return
         
+        # Show statistics panel
+        unchanged = len(operations) - len(changes)
+        stats_text = f"[bold]Preview Summary:[/bold]\n\n"
+        stats_text += f"✓ Files to rename: [green]{len(changes)}[/green]\n"
+        stats_text += f"○ Files unchanged: [dim]{unchanged}[/dim]\n"
+        stats_text += f"━ Total files: {len(operations)}\n"
+        
+        if errors:
+            stats_text += f"\n⚠ Warnings: {len(errors)}"
+        
+        console.print(Panel(stats_text, title="Statistics", border_style="cyan"))
+        console.print()
+        
         # Display preview
         table = Table(title="Rename Preview")
         table.add_column("Original", style="red")
@@ -199,6 +234,7 @@ def preview(
         table.add_column("New Name", style="green")
         table.add_column("Status", style="cyan")
         
+        # Show only files that will change by default, or all if requested
         for op in operations:
             if op.will_change:
                 table.add_row(
@@ -207,16 +243,8 @@ def preview(
                     op.new_name,
                     "✓ Will change"
                 )
-            else:
-                table.add_row(
-                    op.original_path.name,
-                    "→",
-                    op.new_name,
-                    "[dim]No change[/dim]"
-                )
         
         console.print(table)
-        console.print(f"\n[bold]Files to rename:[/bold] {len(changes)} out of {len(operations)}")
         
     except Exception as e:
         console.print(f"[red]Error:[/red] {e}")
@@ -229,6 +257,7 @@ def rename(
     recursive: bool = typer.Option(False, "--recursive", "-r", help="Scan subdirectories"),
     pattern: Optional[str] = typer.Option(None, "--pattern", help="Filter files by pattern"),
     replace: Optional[List[str]] = typer.Option(None, "--replace", help="Replace text (use twice: old new)"),
+    ignore_case: bool = typer.Option(False, "--ignore-case", "-i", help="Case-insensitive replace"),
     prefix: Optional[str] = typer.Option(None, "--prefix", help="Add prefix to filenames"),
     suffix: Optional[str] = typer.Option(None, "--suffix", help="Add suffix before extension"),
     remove: Optional[str] = typer.Option(None, "--remove", help="Remove text from filenames"),
@@ -269,33 +298,10 @@ def rename(
             return
         
         # Setup rename engine
-        engine = RenameEngine()
-        
-        # Add rules based on options
-        if replace:
-            if len(replace) % 2 != 0:
-                console.print("[red]Error: --replace requires pairs of values (old new)[/red]")
-                raise typer.Exit(code=1)
-            
-            for i in range(0, len(replace), 2):
-                engine.add_rule(ReplaceRule(replace[i], replace[i + 1]))
-        
-        if prefix:
-            engine.add_rule(PrefixRule(prefix))
-        
-        if suffix:
-            engine.add_rule(SuffixRule(suffix))
-        
-        if remove:
-            engine.add_rule(RemoveRule(remove))
-        
-        if lowercase:
-            engine.add_rule(CaseRule("lower"))
-        elif uppercase:
-            engine.add_rule(CaseRule("upper"))
-        
-        if number:
-            engine.add_rule(NumberingRule(start=number_start, digits=number_digits))
+        engine = build_rename_engine(
+            replace, ignore_case, prefix, suffix, remove,
+            lowercase, uppercase, number, number_start, number_digits
+        )
         
         if not engine.rules:
             console.print("[yellow]No rename rules specified. Use --help to see available options.[/yellow]")
