@@ -37,6 +37,56 @@ app = typer.Typer(
 console = Console()
 
 
+def load_preset_rules(preset_name: str):
+    """Load rules from a preset and return as command parameters."""
+    from fileninja.presets import PresetManager
+    
+    manager = PresetManager()
+    preset = manager.load_preset(preset_name)
+    
+    if not preset:
+        console.print(f"[red]Preset '{preset_name}' not found.[/red]")
+        raise typer.Exit(code=1)
+    
+    # Extract parameters from preset rules
+    params = {
+        'pattern': preset.pattern,
+        'replace': [],
+        'prefix': None,
+        'suffix': None,
+        'remove': None,
+        'lowercase': False,
+        'uppercase': False,
+        'number': False,
+        'number_start': 1,
+        'number_digits': 3
+    }
+    
+    for rule in preset.rules:
+        if rule.type == "replace":
+            params['replace'].append(rule.params.get('old', ''))
+            params['replace'].append(rule.params.get('new', ''))
+        elif rule.type == "prefix":
+            params['prefix'] = rule.params.get('text', '')
+        elif rule.type == "suffix":
+            params['suffix'] = rule.params.get('text', '')
+        elif rule.type == "remove":
+            params['remove'] = rule.params.get('text', '')
+        elif rule.type == "lowercase":
+            params['lowercase'] = True
+        elif rule.type == "uppercase":
+            params['uppercase'] = True
+        elif rule.type == "number":
+            params['number'] = True
+            params['number_start'] = rule.params.get('start', 1)
+            params['number_digits'] = rule.params.get('digits', 3)
+    
+    if not params['replace']:
+        params['replace'] = None
+    
+    return params
+
+
 def build_rename_engine(
     replace: Optional[List[str]],
     ignore_case: bool,
@@ -147,6 +197,7 @@ def preview(
     path: str = typer.Option(".", "--path", "-p", help="Path to scan"),
     recursive: bool = typer.Option(False, "--recursive", "-r", help="Scan subdirectories"),
     pattern: Optional[str] = typer.Option(None, "--pattern", help="Filter files by pattern"),
+    preset: Optional[str] = typer.Option(None, "--preset", help="Use a saved preset"),
     replace: Optional[List[str]] = typer.Option(None, "--replace", help="Replace text (use twice: old new)"),
     ignore_case: bool = typer.Option(False, "--ignore-case", "-i", help="Case-insensitive replace"),
     prefix: Optional[str] = typer.Option(None, "--prefix", help="Add prefix to filenames"),
@@ -178,6 +229,24 @@ def preview(
       fileninja preview --replace "IMG" "photo" --replace " " "_" --lowercase
     """
     try:
+        # Load preset if specified
+        if preset:
+            preset_params = load_preset_rules(preset)
+            # Override pattern from preset if not specified in command
+            if not pattern and preset_params['pattern']:
+                pattern = preset_params['pattern']
+            # Use preset rules if no manual rules specified
+            if not any([replace, prefix, suffix, remove, lowercase, uppercase, number]):
+                replace = preset_params['replace']
+                prefix = preset_params['prefix']
+                suffix = preset_params['suffix']
+                remove = preset_params['remove']
+                lowercase = preset_params['lowercase']
+                uppercase = preset_params['uppercase']
+                number = preset_params['number']
+                number_start = preset_params['number_start']
+                number_digits = preset_params['number_digits']
+        
         # Scan files
         scanner = FileScanner(path)
         files = scanner.scan(recursive=recursive, pattern=pattern)
@@ -256,6 +325,7 @@ def rename(
     path: str = typer.Option(".", "--path", "-p", help="Path to scan"),
     recursive: bool = typer.Option(False, "--recursive", "-r", help="Scan subdirectories"),
     pattern: Optional[str] = typer.Option(None, "--pattern", help="Filter files by pattern"),
+    preset: Optional[str] = typer.Option(None, "--preset", help="Use a saved preset"),
     replace: Optional[List[str]] = typer.Option(None, "--replace", help="Replace text (use twice: old new)"),
     ignore_case: bool = typer.Option(False, "--ignore-case", "-i", help="Case-insensitive replace"),
     prefix: Optional[str] = typer.Option(None, "--prefix", help="Add prefix to filenames"),
@@ -266,6 +336,7 @@ def rename(
     number: bool = typer.Option(False, "--number", help="Add sequential numbers"),
     number_start: int = typer.Option(1, "--number-start", help="Starting number for numbering"),
     number_digits: int = typer.Option(3, "--number-digits", help="Number of digits for numbering"),
+    on_conflict: str = typer.Option("skip", "--on-conflict", help="How to handle conflicts: skip, number, abort"),
     yes: bool = typer.Option(False, "--yes", "-y", help="Skip confirmation prompt")
 ):
     """
@@ -289,6 +360,24 @@ def rename(
     IMPORTANT: Use 'fileninja undo' if you make a mistake!
     """
     try:
+        # Load preset if specified
+        if preset:
+            preset_params = load_preset_rules(preset)
+            # Override pattern from preset if not specified in command
+            if not pattern and preset_params['pattern']:
+                pattern = preset_params['pattern']
+            # Use preset rules if no manual rules specified
+            if not any([replace, prefix, suffix, remove, lowercase, uppercase, number]):
+                replace = preset_params['replace']
+                prefix = preset_params['prefix']
+                suffix = preset_params['suffix']
+                remove = preset_params['remove']
+                lowercase = preset_params['lowercase']
+                uppercase = preset_params['uppercase']
+                number = preset_params['number']
+                number_start = preset_params['number_start']
+                number_digits = preset_params['number_digits']
+        
         # Scan files
         scanner = FileScanner(path)
         files = scanner.scan(recursive=recursive, pattern=pattern)
@@ -311,7 +400,7 @@ def rename(
         operations = engine.preview(files)
         
         # Validate operations
-        is_valid, errors = engine.validate_operations(operations)
+        is_valid, errors = engine.validate_operations(operations, on_conflict)
         if not is_valid:
             console.print("[red]Validation errors:[/red]")
             for error in errors:
@@ -352,7 +441,7 @@ def rename(
         ) as progress:
             task = progress.add_task(description="Renaming...", total=len(changes))
             
-            results = engine.execute(operations)
+            results = engine.execute(operations, on_conflict=on_conflict)
             
             progress.update(task, completed=len(changes))
         
@@ -477,6 +566,211 @@ def version():
     console.print("🥷 A lightweight CLI tool for bulk file organization and renaming")
     console.print("\n[dim]For help: fileninja --help")
     console.print("For command help: fileninja COMMAND --help[/dim]")
+
+
+# Create preset subcommand group
+preset_app = typer.Typer(help="Manage rename presets")
+app.add_typer(preset_app, name="preset")
+
+
+@preset_app.command("save")
+def preset_save(
+    name: str = typer.Argument(..., help="Name for the preset"),
+    description: str = typer.Option("", "--description", "-d", help="Description of the preset"),
+    pattern: Optional[str] = typer.Option(None, "--pattern", help="File pattern to apply"),
+    replace: Optional[List[str]] = typer.Option(None, "--replace", help="Replace text (use twice: old new)"),
+    prefix: Optional[str] = typer.Option(None, "--prefix", help="Add prefix to filenames"),
+    suffix: Optional[str] = typer.Option(None, "--suffix", help="Add suffix before extension"),
+    remove: Optional[str] = typer.Option(None, "--remove", help="Remove text from filenames"),
+    lowercase: bool = typer.Option(False, "--lowercase", help="Convert to lowercase"),
+    uppercase: bool = typer.Option(False, "--uppercase", help="Convert to uppercase"),
+    number: bool = typer.Option(False, "--number", help="Add sequential numbers"),
+    number_start: int = typer.Option(1, "--number-start", help="Starting number"),
+    number_digits: int = typer.Option(3, "--number-digits", help="Number of digits")
+):
+    """
+    Save a preset for reuse.
+    
+    EXAMPLES:
+      # Save a simple preset
+      fileninja preset save clean-spaces --replace " " "_" --lowercase
+      
+      # Save a photo organizing preset
+      fileninja preset save photos --pattern "*.jpg" --replace "IMG" "photo" --number
+      
+      # Save with description
+      fileninja preset save docs -d "Organize documents" --prefix "doc_" --lowercase
+    """
+    try:
+        from fileninja.presets import PresetManager, Preset, PresetRule
+        
+        # Build rules list
+        rules = []
+        
+        if replace and len(replace) >= 2:
+            for i in range(0, len(replace), 2):
+                if i + 1 < len(replace):
+                    rules.append(PresetRule(type="replace", params={"old": replace[i], "new": replace[i+1]}))
+        
+        if prefix:
+            rules.append(PresetRule(type="prefix", params={"text": prefix}))
+        
+        if suffix:
+            rules.append(PresetRule(type="suffix", params={"text": suffix}))
+        
+        if remove:
+            rules.append(PresetRule(type="remove", params={"text": remove}))
+        
+        if lowercase:
+            rules.append(PresetRule(type="lowercase", params={}))
+        
+        if uppercase:
+            rules.append(PresetRule(type="uppercase", params={}))
+        
+        if number:
+            rules.append(PresetRule(type="number", params={"start": number_start, "digits": number_digits}))
+        
+        if not rules:
+            console.print("[yellow]No rules specified. Use --help to see available options.[/yellow]")
+            return
+        
+        # Create preset
+        preset = Preset(
+            name=name,
+            description=description,
+            rules=rules,
+            pattern=pattern
+        )
+        
+        # Save preset
+        manager = PresetManager()
+        manager.save_preset(preset)
+        
+        console.print(f"[green]✓ Preset '{name}' saved successfully![/green]")
+        console.print(f"\nUse it with: [cyan]fileninja rename --preset {name}[/cyan]")
+        
+    except Exception as e:
+        console.print(f"[red]Error:[/red] {e}")
+        raise typer.Exit(code=1)
+
+
+@preset_app.command("list")
+def preset_list():
+    """
+    List all saved presets.
+    
+    EXAMPLE:
+      fileninja preset list
+    """
+    try:
+        from fileninja.presets import PresetManager
+        
+        manager = PresetManager()
+        presets = manager.list_presets()
+        
+        if not presets:
+            console.print("[yellow]No presets found.[/yellow]")
+            console.print("\nCreate one with: [cyan]fileninja preset save NAME [OPTIONS][/cyan]")
+            return
+        
+        table = Table(title="Saved Presets")
+        table.add_column("Name", style="cyan", width=20)
+        table.add_column("Pattern", style="blue", width=15)
+        table.add_column("Rules", style="green", justify="right")
+        table.add_column("Description", style="white")
+        
+        for preset in presets:
+            table.add_row(
+                preset.name,
+                preset.pattern or "[dim]all[/dim]",
+                str(len(preset.rules)),
+                preset.description or "[dim]No description[/dim]"
+            )
+        
+        console.print(table)
+        console.print(f"\n[dim]Use: fileninja preset show NAME for details[/dim]")
+        
+    except Exception as e:
+        console.print(f"[red]Error:[/red] {e}")
+        raise typer.Exit(code=1)
+
+
+@preset_app.command("show")
+def preset_show(
+    name: str = typer.Argument(..., help="Name of the preset to show")
+):
+    """
+    Show details of a preset.
+    
+    EXAMPLE:
+      fileninja preset show clean-spaces
+    """
+    try:
+        from fileninja.presets import PresetManager
+        
+        manager = PresetManager()
+        preset = manager.load_preset(name)
+        
+        if not preset:
+            console.print(f"[red]Preset '{name}' not found.[/red]")
+            return
+        
+        # Display preset details
+        info = f"[bold]Preset:[/bold] {preset.name}\n\n"
+        
+        if preset.description:
+            info += f"[bold]Description:[/bold] {preset.description}\n\n"
+        
+        if preset.pattern:
+            info += f"[bold]Pattern:[/bold] {preset.pattern}\n\n"
+        
+        info += f"[bold]Rules:[/bold]\n"
+        for i, rule in enumerate(preset.rules, 1):
+            info += f"  {i}. {rule.type}"
+            if rule.params:
+                params_str = ", ".join(f"{k}={v}" for k, v in rule.params.items())
+                info += f" ({params_str})"
+            info += "\n"
+        
+        console.print(Panel(info, title=f"Preset: {name}", border_style="cyan"))
+        console.print(f"\n[dim]Use with: fileninja rename --preset {name}[/dim]")
+        
+    except Exception as e:
+        console.print(f"[red]Error:[/red] {e}")
+        raise typer.Exit(code=1)
+
+
+@preset_app.command("delete")
+def preset_delete(
+    name: str = typer.Argument(..., help="Name of the preset to delete")
+):
+    """
+    Delete a preset.
+    
+    EXAMPLE:
+      fileninja preset delete old-preset
+    """
+    try:
+        from fileninja.presets import PresetManager
+        
+        manager = PresetManager()
+        
+        # Confirm deletion
+        confirm = Confirm.ask(f"[bold]Delete preset '{name}'?[/bold]", default=False)
+        if not confirm:
+            console.print("[yellow]Deletion cancelled.[/yellow]")
+            return
+        
+        success = manager.delete_preset(name)
+        
+        if success:
+            console.print(f"[green]✓ Preset '{name}' deleted successfully![/green]")
+        else:
+            console.print(f"[red]Preset '{name}' not found.[/red]")
+        
+    except Exception as e:
+        console.print(f"[red]Error:[/red] {e}")
+        raise typer.Exit(code=1)
 
 
 if __name__ == "__main__":

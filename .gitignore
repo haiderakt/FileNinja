@@ -36,6 +36,15 @@ ENV/
 .fileninja_history.json
 .fileninja_config.json
 
+# Extra docs and demo files
+GETTING_STARTED.md
+QUICKSTART.md
+STRUCTURE.md
+CHANGELOG.md
+demo.py
+examples.py
+install.ps1
+
 # OS
 .DS_Store
 Thumbs.db

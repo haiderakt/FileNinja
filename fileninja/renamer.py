@@ -168,18 +168,20 @@ class RenameEngine:
         
         return operations
     
-    def execute(self, operations: List[RenameOperation], dry_run: bool = False) -> List[Tuple[Path, Path]]:
+    def execute(self, operations: List[RenameOperation], dry_run: bool = False, on_conflict: str = "skip") -> List[Tuple[Path, Path]]:
         """
         Execute the rename operations.
         
         Args:
             operations: List of RenameOperation objects
             dry_run: If True, don't actually rename files
+            on_conflict: How to handle conflicts ("skip", "number", "abort")
             
         Returns:
             List of tuples (old_path, new_path) for successful renames
         """
         results = []
+        conflict_counter = {}
         
         for op in operations:
             if not op.will_change:
@@ -187,13 +189,31 @@ class RenameEngine:
             
             if not dry_run:
                 try:
-                    # Check if target already exists
-                    if op.new_path.exists():
-                        print(f"Warning: {op.new_path} already exists, skipping...")
-                        continue
+                    new_path = op.new_path
                     
-                    op.original_path.rename(op.new_path)
-                    results.append((op.original_path, op.new_path))
+                    # Check if target already exists
+                    if new_path.exists():
+                        if on_conflict == "skip":
+                            print(f"Warning: {new_path} already exists, skipping...")
+                            continue
+                        elif on_conflict == "number":
+                            # Add number to make unique
+                            stem = new_path.stem
+                            ext = new_path.suffix
+                            parent = new_path.parent
+                            counter = conflict_counter.get(str(new_path), 1)
+                            
+                            while new_path.exists():
+                                new_path = parent / f"{stem}_{counter}{ext}"
+                                counter += 1
+                            
+                            conflict_counter[str(op.new_path)] = counter
+                        elif on_conflict == "abort":
+                            print(f"Error: {new_path} already exists, aborting...")
+                            return results  # Return what we've done so far
+                    
+                    op.original_path.rename(new_path)
+                    results.append((op.original_path, new_path))
                 except Exception as e:
                     print(f"Error renaming {op.original_path}: {e}")
             else:
@@ -201,12 +221,13 @@ class RenameEngine:
         
         return results
     
-    def validate_operations(self, operations: List[RenameOperation]) -> Tuple[bool, List[str]]:
+    def validate_operations(self, operations: List[RenameOperation], on_conflict: str = "skip") -> Tuple[bool, List[str]]:
         """
         Validate rename operations for potential issues.
         
         Args:
             operations: List of RenameOperation objects
+            on_conflict: How conflicts will be handled ("skip", "number", "abort")
             
         Returns:
             Tuple of (is_valid, list of error messages)
@@ -223,11 +244,12 @@ class RenameEngine:
             if any(char in op.new_name for char in invalid_chars):
                 errors.append(f"Invalid characters in: {op.new_name}")
             
-            # Check for duplicate target names
-            if op.new_name in new_names:
-                errors.append(f"Duplicate target name: {op.new_name}")
-            else:
-                new_names[op.new_name] = op.original_path
+            # Check for duplicate target names (unless numbering will handle it)
+            if on_conflict != "number":
+                if op.new_name in new_names:
+                    errors.append(f"Duplicate target name: {op.new_name}")
+                else:
+                    new_names[op.new_name] = op.original_path
             
             # Check for empty filenames
             if not op.new_name or op.new_name.strip() == "":
